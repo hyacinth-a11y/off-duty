@@ -12,6 +12,7 @@ app.use(express.json());
 if (process.env.APP_PASSWORD) {
   app.use((req, res, next) => {
     if (req.path === '/api/cron') return next(); // guarded by its own CRON_KEY below
+    if (req.path === '/api/health') return next(); // harmless wake-up ping, no data
     if (req.path === '/api/calendar.ics') return next(); // guarded by its own feed key below
     const hdr = req.headers.authorization || '';
     const [, b64] = hdr.split(' ');
@@ -22,6 +23,43 @@ if (process.env.APP_PASSWORD) {
 }
 
 app.use(express.static(path.join(__dirname, 'public')));
+
+// ---------------- startup state ----------------
+// The app starts listening immediately and connects to the datastore in the
+// background (see the bottom of this file). Until that finishes, API calls
+// that need data are answered with a clear "starting up" message instead of
+// crashing the process — a database hiccup should cost one slow request, not
+// hours of downtime.
+let storeReady = false;
+let storeError = '';
+
+// A tiny always-available endpoint. Safe to use as the external wake-up ping:
+// it needs no password and no key, and it answers 200 even while the
+// datastore is still connecting, so the pinger never records a failure.
+// It also reports memory and uptime. The free host kills the app if it goes
+// over 512 MB, which looks exactly like a database failure from the outside
+// (the service just stops answering). memory_mb tells the two apart without
+// digging through host logs: if it climbs towards 512 over hours or days,
+// memory is the problem; if it stays flat, it isn't.
+app.get('/api/health', (req, res) => {
+  const mem = process.memoryUsage();
+  res.json({
+    ok: true,
+    store: storeReady ? 'ready' : 'starting',
+    error: storeError || undefined,
+    memory_mb: Math.round(mem.rss / 1048576),
+    limit_mb: 512,
+    uptime_minutes: Math.round(process.uptime() / 60),
+  });
+});
+
+app.use('/api', (req, res, next) => {
+  if (storeReady) return next();
+  // Keep the wake-up ping happy: it only exists to wake the service, and the
+  // in-process scheduler sends the notices once the datastore is up.
+  if (req.path === '/cron') return res.json({ ok: true, warming: true });
+  res.status(503).json({ error: 'Starting up — the datastore is not ready yet.' + (storeError ? ' Last error: ' + storeError : '') });
+});
 
 const db = () => load();
 const ok = (res, data) => res.json(data ?? { ok: true });
@@ -456,9 +494,34 @@ app.put('/api/settings', (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 const { initStore } = require('./db');
-initStore().then(() => {
-  app.listen(PORT, () => {
-    console.log(`Time-off app running on http://localhost:${PORT}`);
-    startScheduler();
-  });
-}).catch(e => { console.error('Failed to initialize storage:', e.message); process.exit(1); });
+
+// Listen FIRST, connect to the datastore after.
+//
+// This used to be the other way round, with process.exit(1) if the database
+// was unreachable. On a free host that is costly: the process dies, the host
+// restarts it, it dies again, and every request in the meantime gets a 503.
+// An external pinger sees nothing but failures and eventually switches itself
+// off. Binding the port first means the service is always "up"; a database
+// that is slow to wake, or briefly unreachable, is retried quietly in the
+// background until it answers.
+app.listen(PORT, () => {
+  console.log(`Time-off app running on http://localhost:${PORT}`);
+});
+
+(async function connectStore() {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await initStore();
+      storeReady = true;
+      storeError = '';
+      console.log('Datastore ready — starting the scheduler');
+      startScheduler();
+      return;
+    } catch (e) {
+      storeError = e.message;
+      const waitMs = Math.min(30000, 2000 * attempt);
+      console.error(`Failed to initialize storage (attempt ${attempt}): ${e.message} — retrying in ${Math.round(waitMs / 1000)}s`);
+      await new Promise(r => setTimeout(r, waitMs));
+    }
+  }
+})();
