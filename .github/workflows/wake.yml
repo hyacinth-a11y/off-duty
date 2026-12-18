@@ -1,0 +1,72 @@
+name: Wake Off Duty
+
+# Keeps the Off Duty app awake during the working day so its built-in
+# scheduler can send notices.
+#
+# Why a browser and not a simple ping: Render's free tier answers a plain
+# request to a sleeping service with a 503 "waking up" page and does NOT
+# start the server. That page contains JavaScript, and it is that script
+# running in a real browser that tells Render to boot. So this job opens the
+# app in a real headless browser.
+#
+# It runs every 30 minutes from 8am to 9:30pm Manila time, which both wakes
+# the app in the morning and keeps it awake through the day. Overnight it is
+# allowed to sleep, which keeps usage near 430 of the 750 free hours a month.
+
+on:
+  schedule:
+    # Times are UTC. The Philippines is UTC+8, so 00:00 UTC = 8:00 AM Manila
+    # and 13:30 UTC = 9:30 PM Manila.
+    - cron: '0,30 0-13 * * *'
+  # Adds a "Run workflow" button on the Actions tab so you can test it.
+  workflow_dispatch:
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    # Don't let a slow wake-up pile up on the next scheduled run.
+    timeout-minutes: 10
+    steps:
+      - name: Install a real browser
+        run: |
+          npm init -y > /dev/null
+          npm install playwright@1.49.1 > /dev/null
+          npx playwright install --with-deps chromium > /dev/null
+
+      - name: Open the app in the browser until it answers
+        run: |
+          cat > wake.cjs <<'SCRIPT'
+          const { chromium } = require('playwright');
+
+          (async () => {
+            const url = 'https://off-duty.onrender.com/api/health';
+            const browser = await chromium.launch();
+            const page = await browser.newPage();
+            let ok = false;
+
+            for (let attempt = 1; attempt <= 8; attempt++) {
+              try {
+                const res = await page.goto(url, { waitUntil: 'load', timeout: 120000 });
+                const status = res ? res.status() : 0;
+                console.log('Attempt ' + attempt + ': HTTP ' + status);
+                if (status === 200) {
+                  console.log((await page.innerText('body')).slice(0, 300));
+                  ok = true;
+                  break;
+                }
+              } catch (e) {
+                console.log('Attempt ' + attempt + ': ' + e.message.split('\n')[0]);
+              }
+              // Leave Render's holding page open so its own script can run.
+              // That is the step that actually starts the service.
+              await page.waitForTimeout(20000);
+            }
+
+            await browser.close();
+            if (!ok) {
+              console.log('The app did not wake after 8 attempts.');
+              process.exit(1);
+            }
+          })();
+          SCRIPT
+          node wake.cjs
